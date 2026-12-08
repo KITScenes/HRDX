@@ -5,6 +5,18 @@ import torch
 import numpy as np
 from shapely.geometry import LineString
 
+# the config's classes (set_cat2id in main); one dict object shared by all tracking modules
+cat2id = {
+    'ped_crossing': 0,
+    'divider': 1,
+    'boundary': 2,
+}
+
+
+def set_cat2id(new_cat2id):
+    cat2id.clear()
+    cat2id.update(new_cat2id)
+
 def import_plugin(cfg):
     '''
         import modules from plguin/xx, registry will be update

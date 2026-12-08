@@ -2,6 +2,8 @@ from functools import partial
 import hashlib
 import numpy as np
 from multiprocessing import Pool
+
+import torch
 from mmengine.fileio import dump, load
 from mmengine.utils import ProgressBar
 from .AP import instance_match, average_precision
@@ -32,11 +34,28 @@ from ..builder import build_dataloader
 INTERP_NUM = 200 # number of points to interpolate during evaluation
 THRESHOLDS = [0.5, 1.0, 1.5] # AP thresholds
 N_WORKERS = int(os.getenv('MAPTRACKER_EVAL_WORKERS', '16'))  # num workers to parallel
+
+
+def _single_thread_worker():
+    """Pool initializer: one torch thread per worker. The workers are fork()ed; after inference or training the parent
+    has used torch's OpenMP thread pool, and a forked OpenMP runtime hangs in the first parallel region (torch.cdist in
+    the Chamfer distance)."""
+    torch.set_num_threads(1)
 SAMPLE_DIST = 0.15
+
+
+def _is_kitscenes(dataset):
+    return type(dataset).__name__ == 'KITScenesDataset'
 
 
 class VectorEvaluate(object):
     """Evaluator for vectorized map.
+
+    KITScenes (``KITScenesDataset``): the GT is collected from the info file in memory (no ``./tmp_gts_*.pkl``, which
+    outlived a new conversion: its name hashed only the info path), keyed on the infos' ``labels_key``
+    (``metadata.labels_id`` of the conversion); a submission that states another
+    ``labels_key`` (predictions on the infos of another conversion) and a submission whose tokens differ from the GT's
+    (a missing or an extra token) are refused.
 
     Args:
         dataset_cfg (Config): dataset cfg for gt
@@ -87,8 +106,43 @@ class VectorEvaluate(object):
         else:
             self.attr_eval_thr_idx = 0
         
-    @cached_property
+    @property
     def gts(self) -> Dict[str, Dict[int, List[NDArray]]]:
+        if _is_kitscenes(self.dataset):
+            # in memory, keyed on the labels of the info file (a new conversion is collected again)
+            key = self.dataset.labels_key
+            if getattr(self, '_gts_key', None) != key:
+                from plugin.kitscenes_infos import eval_tokens
+                gts = self._collect_gts()
+                # the scored frames of the infos (metadata.eval_tokens; the same for every model), in their order
+                scored = eval_tokens(self.dataset.metadata, self.dataset.ann_file, gts)
+                self._gts, self._gts_key = {t: gts[t] for t in scored}, key
+            return self._gts
+        if getattr(self, '_gts', None) is None:
+            self._gts = self._cached_gts()
+        return self._gts
+
+    def _collect_gts(self):
+        print('collecting gts...')
+        gts = {}
+        self.dataloader = build_dataloader(
+            self.dataset,
+            samples_per_gpu=1,
+            workers_per_gpu=self.n_workers,
+            num_gpus=1,
+            dist=False,
+            shuffle=False,
+            runner_type=dict(type='IterBasedRunner'))
+        pbar = ProgressBar(len(self.dataloader))
+        for data in self.dataloader:
+            token = deepcopy(data['img_metas'].data[0][0]['token'])
+            gt = deepcopy(data['vectors'].data[0][0])
+            gts[token] = gt
+            pbar.update()
+            del data # avoid dataloader memory crash
+        return gts
+
+    def _cached_gts(self):
         roi_size = self.dataset.roi_size
         if 'av2' in self.dataset.ann_file:
             dataset = 'av2'
@@ -107,25 +161,9 @@ class VectorEvaluate(object):
             print(f'loading cached gts from {tmp_file}')
             gts = load(tmp_file)
             return gts
-        
-        print('collecting gts...')
-        gts = {}
-        self.dataloader = build_dataloader(
-            self.dataset,
-            samples_per_gpu=1,
-            workers_per_gpu=self.n_workers,
-            num_gpus=1,
-            dist=False,
-            shuffle=False,
-            runner_type=dict(type='IterBasedRunner'))
-        pbar = ProgressBar(len(self.dataloader))
-        for data in self.dataloader:
-            token = deepcopy(data['img_metas'].data[0][0]['token'])
-            gt = deepcopy(data['vectors'].data[0][0])
-            gts[token] = gt
-            pbar.update()
-            del data # avoid dataloader memory crash
-        
+
+        gts = self._collect_gts()
+
         if not os.path.exists(tmp_file):
             print(f"saving gt to {tmp_file}")
             dump(gts, tmp_file)
@@ -266,8 +304,32 @@ class VectorEvaluate(object):
 
         return tp_fp_score_by_thr, attr_counts, attr_value_counts
         
-    def evaluate(self, 
-                 result_path: str, 
+    def _check_kitscenes_submission(self, submission, result_path):
+        from plugin.kitscenes_infos import has_labels
+        if not has_labels(self.dataset.metadata):
+            raise ValueError(f'{self.dataset.ann_file}: label-free infos (a test split) have no GT to evaluate')
+        gt_key = self.dataset.labels_key
+        meta = submission.get('meta') or {}
+        pred_key = meta.get('labels_key')
+        gt_frames, pred_frames = self.dataset.metadata.get('frames_id'), meta.get('frames_id')
+        if gt_frames and pred_frames and gt_frames != pred_frames:
+            raise ValueError(f'{result_path}: predictions for other scored frames (frames_id {pred_frames}) than the '
+                             f'GT\'s ({self.dataset.ann_file}: {gt_frames})')
+        if meta.get('has_labels') is not False and pred_key is not None and pred_key != gt_key:
+            raise ValueError(f'{result_path}: the predictions were made on infos with {pred_key}, the evaluation GT '
+                             f'({self.dataset.ann_file}) has {gt_key}: another conversion; infer again')
+        pred_tokens, gt_tokens = set(submission['results']), set(self.gts)
+        missing, extra = sorted(gt_tokens - pred_tokens), sorted(pred_tokens - gt_tokens)
+        if missing:
+            raise ValueError(
+                f'{result_path}: {len(missing)} of the {len(gt_tokens)} scored GT frames ({self.dataset.ann_file}, '
+                f'metadata.eval_tokens) have no prediction (e.g. {missing[:2]}); predictions and GT must come from the '
+                f'same infos')
+        if extra:  # predicting more frames is allowed (e.g. every stream frame): not scored
+            print(f'{len(extra)} predicted frames are not scored (not in metadata.eval_tokens), ignored')
+
+    def evaluate(self,
+                 result_path: str,
                  metric: str='chamfer', 
                  logger: Optional[Logger]=None) -> Dict[str, float]:
         ''' Do evaluation for a submission file and print evalution results to `logger` if specified.
@@ -283,8 +345,10 @@ class VectorEvaluate(object):
         '''
         
         results = load(result_path)
+        if _is_kitscenes(self.dataset):
+            self._check_kitscenes_submission(results, result_path)
         results = results['results']
-        
+
         # re-group samples and gt by label
         samples_by_cls = {label: [] for label in self.id2cat.keys()}
         num_gts = {label: 0 for label in self.id2cat.keys()}
@@ -369,7 +433,7 @@ class VectorEvaluate(object):
         print(f'\nevaluating {len(self.id2cat)} categories...')
         start = time()
         if self.n_workers > 0:
-            pool = Pool(self.n_workers)
+            pool = Pool(self.n_workers, initializer=_single_thread_worker)
         
         sum_mAP = 0
         pbar = ProgressBar(len(self.id2cat))
@@ -556,14 +620,8 @@ class VectorEvaluate(object):
             for thr in self.thresholds:
                 mAP_normal += result_dict[self.id2cat[label]][f'AP@{thr}']
 
-        if 'av2' in self.dataset.ann_file:
-            divisor = 9#dataset = 'av2'
-        elif 'rdx' in self.dataset.ann_file.lower():
-            divisor = 10*3#dataset = 'RDX'
-        else:
-            divisor = 9#'nusc'
-
-        mAP_normal = mAP_normal / divisor#9
+        # the mean over the classes and thresholds summed above (was 9 or, for any path containing 'rdx', 30)
+        mAP_normal = mAP_normal / (len(self.id2cat) * len(self.thresholds))
         print_log(f'mAP_normal = {mAP_normal:.4f}\n', logger=logger)
         # print_log(f'mAP_hard = {mAP_easy:.4f}\n', logger=logger)
 

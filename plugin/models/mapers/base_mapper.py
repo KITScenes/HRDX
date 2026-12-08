@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from plugin.utils.fp16_utils import auto_fp16
 from mmengine.logging import print_log
+from mmengine.model import BaseDataPreprocessor
 from mmengine.utils import is_list_of
 
 from mmengine.logging import MMLogger
@@ -97,39 +98,43 @@ class BaseMapper(nn.Module, metaclass=ABCMeta):
             kwargs.pop('rescale')
             return self.forward_test(*args, **kwargs)
 
-    def train_step(self, data_dict, optimizer):
-        """The iteration step during training.
-
-        This method defines an iteration step during training, except for the
-        back propagation and optimizer updating, which are done in an optimizer
-        hook. Note that in some complicated cases or models, the whole process
-        including back propagation and optimizer updating is also defined in
-        this method, such as GAN.
-
-        Args:
-            data_dict (dict): The output of dataloader.
-            optimizer (:obj:`torch.optim.Optimizer` | dict): The optimizer of
-                runner is passed to ``train_step()``. This argument is unused
-                and reserved.
+    def train_step(self, data, optim_wrapper):
+        """One training iteration as mmengine runs it without a launcher (single process, single GPU): the same steps
+        as ``MMDistributedDataParallel.train_step``, which is used under ``tools/dist_train.sh``.
 
         Returns:
-            dict: It should contain at least 3 keys: ``loss``, ``log_vars``, \
-                ``num_samples``.
-
-                - ``loss`` is a tensor for back propagation, which can be a \
-                weighted sum of multiple losses.
-                - ``log_vars`` contains all the variables to be sent to the
-                logger.
-                - ``num_samples`` indicates the batch size (when the model is \
-                DDP, it means the batch size on each GPU), which is used for \
-                averaging the logs.
+            dict: the parsed losses for logging.
         """
-        loss, log_vars, num_samples = self(**data_dict)
-        
-        outputs = dict(
-            loss=loss, log_vars=log_vars, num_samples=num_samples)
+        with optim_wrapper.optim_context(self):
+            data = self.data_preprocessor(data, training=True)
+            losses = self(**data, mode='loss')
+        parsed_loss, log_vars = self.parse_losses(losses)
+        optim_wrapper.update_params(parsed_loss)
+        return log_vars
 
-        return outputs
+    def to(self, *args, **kwargs):
+        """Also move the data preprocessor's target device, as mmengine's ``BaseModel.to`` does: without a DDP
+        wrapper nothing else brings the inputs to the model's device."""
+        device = torch._C._nn._parse_to(*args, **kwargs)[0]
+        if device is not None:
+            self._set_device(torch.device(device))
+        return super().to(*args, **kwargs)
+
+    def cuda(self, device=None):
+        if device is None or isinstance(device, int):
+            device = torch.device('cuda', index=device)
+        self._set_device(torch.device(device))
+        return super().cuda(device)
+
+    def cpu(self):
+        self._set_device(torch.device('cpu'))
+        return super().cpu()
+
+    def _set_device(self, device):
+        def apply_fn(module):
+            if isinstance(module, BaseDataPreprocessor):
+                module._device = device
+        self.apply(apply_fn)
 
     def parse_losses(self, losses):
         """Parse the raw outputs (losses) from the network."""

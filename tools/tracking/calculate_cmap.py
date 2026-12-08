@@ -1,5 +1,6 @@
 import argparse
 from mmengine.config import Config
+from mmengine.registry import init_default_scope
 from mmdet3d.registry import DATASETS
 import cv2
 import torch
@@ -17,18 +18,6 @@ fontScale              = 2
 fontColor              = (255,0,0)
 thickness              = 2
 lineType               = 2
-
-cat2id = {
-    'ped_crossing': 0,
-    'divider': 1,
-    'boundary': 2,
-}
-
-id2cat = {
-    0:'ped_crossing',
-    1:'divider',
-    2:'boundary',
-}
 
 COLOR_MAPS_BGR = {
     # bgr colors
@@ -233,7 +222,7 @@ def get_tpfp_from_scene_single(scene_name,args,scene_name2token,pred_results,gts
         gt_matching,threshold):
     
     ### generate tp-fp list in a single scene
-    tpfp_score_record = {0:[],1:[],2:[]}
+    tpfp_score_record = {label: [] for label in cat2id.values()}
     scene_gt_matching = gt_matching[scene_name]['instance_ids']
 
     if args.consist:
@@ -307,6 +296,8 @@ def main():
     args = parse_args()
     cfg = Config.fromfile(args.config)
     import_plugin(cfg)
+    set_cat2id(cfg.cat2id)  # the config's classes, not the hard-coded three
+    init_default_scope(cfg.get('default_scope', 'mmdet3d'))  # the plugin's transforms, as prepare_gt_tracks.py
     dataset = DATASETS.build(cfg.eval_config)
 
     dataset[0]
@@ -322,14 +313,37 @@ def main():
         scene_name2token[scene].append(token)
     all_scene_names = sorted(list(scene_name2idx.keys()))
 
-    gt_matching_path = cfg.eval_config.ann_file.replace('.pkl','_gt_tracks.pkl',)
-    with open(gt_matching_path,'rb') as pf:
-        gt_matching = pickle.load(pf)
+    if hasattr(dataset, 'load_gt_tracks'):
+        # KITScenesDataset: the converter's ID-based tracks, checked against the samples of the eval dataset (the
+        # frame index below is the position in the dataset's scene)
+        gt_matching = dataset.load_gt_tracks()
+    else:
+        gt_matching_path = cfg.eval_config.ann_file.replace('.pkl','_gt_tracks.pkl',)
+        with open(gt_matching_path,'rb') as pf:
+            gt_matching = pickle.load(pf)
     
 
     pred_matching_path = args.result_path
     with open(pred_matching_path,'rb') as ppf:
         pred_matching_result_raw = pickle.load(ppf)
+    if type(dataset).__name__ == 'KITScenesDataset':
+        # C-mAP on the scored frames (metadata.eval_tokens): the tracks run over the frames of the infos, so these
+        # must be all of them (the default: stream infos and scored frames at the same interval)
+        from plugin.kitscenes_infos import eval_tokens
+        scored = eval_tokens(dataset.metadata, dataset.ann_file, [s['token'] for s in dataset.samples])
+        if scored != [s['token'] for s in dataset.samples]:
+            raise ValueError(f'{cfg.eval_config.ann_file}: the scored frames ({len(scored)}, metadata.eval_frames '
+                             f'{dataset.metadata.get("eval_frames")}) are not the frames of the infos '
+                             f'({len(dataset.samples)}): score C-mAP with kitscenes-map-eval --consistency on '
+                             f'submission_kitscenes_tracks.json')
+        # predictions and GT paired by token: a missing or an extra token is an error (predictions of other infos)
+        pred_tokens = [res['meta']['token'] for res in pred_matching_result_raw]
+        gt_tokens = [s['token'] for s in dataset.samples]
+        missing, extra = sorted(set(gt_tokens) - set(pred_tokens)), sorted(set(pred_tokens) - set(gt_tokens))
+        if missing or extra or len(pred_tokens) != len(set(pred_tokens)):
+            raise ValueError(f'{pred_matching_path}: the predicted tokens differ from the GT ({cfg.eval_config.ann_file}): '
+                             f'{len(missing)} without prediction (e.g. {missing[:2]}), {len(extra)} not in the GT '
+                             f'(e.g. {extra[:2]}), {len(pred_tokens) - len(set(pred_tokens))} duplicates')
 
     roi_size = torch.tensor(cfg.roi_size).numpy()
     origin = torch.tensor(cfg.pc_range[:2]).numpy()
@@ -366,7 +380,7 @@ def main():
         result_dict[threshold] = get_mAP(tpfp_score_list,num_gts,threshold)
         print(result_dict[threshold])
     
-    cat_mean_AP = np.array([0.,0.,0.])
+    cat_mean_AP = np.zeros(len(cat2id))
     mean_AP = 0
     for thr in thresholds_list:
         for cat_name in cat2id.keys():

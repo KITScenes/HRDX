@@ -120,6 +120,10 @@ def main():
     _import_plugins(cfg, args.config)
 
     adapt_legacy_runner_cfg(cfg)
+    if 'num_train_samples' in cfg and cfg.train_dataloader.dataset.get('type') == 'KITScenesDataset':
+        # the KITScenes configs compute the schedule from the train infos when they are read
+        from plugin.kitscenes_infos import check_train_schedule
+        check_train_schedule(cfg.num_train_samples, cfg.train_dataloader.dataset.ann_file)
 
     if args.work_dir is not None:
         cfg.work_dir = args.work_dir

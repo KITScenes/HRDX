@@ -1,3 +1,7 @@
+> **KITScenes port.** This fork of [HRDX](https://github.com/honda-research-institute/HRDX) (commit `a415c5f`) trains and evaluates the HRDX MapTracker baselines (camera, aerial and fusion modes) on the [KITScenes](https://huggingface.co/datasets/KIT-MRT/KITScenes-Multimodal) dataset v2.0.0. What differs from upstream: [KITScenes at a glance](docs/kitscenes.md#kitscenes-at-a-glance); the runbook: [docs/kitscenes.md](docs/kitscenes.md); [kitscenes-map-perception](https://github.com/KITScenes/kitscenes-map-perception) sets up the environment for it. The changes to the upstream code were made at the Karlsruhe Institute of Technology (KIT) in 2026; the commits on top of upstream contain them. Licence: HRDX's terms (non-commercial, GPL-3.0 for research), [LICENSE](LICENSE) and [LICENSE_GPL](LICENSE_GPL).
+>
+> **KITScenes:** [kitscenes.com](https://kitscenes.com/) · [dataset on Hugging Face](https://huggingface.co/datasets/KIT-MRT/KITScenes-Multimodal) · [paper](https://arxiv.org/abs/2606.02956) · [kitscenes API](https://github.com/KIT-MRT/kitscenes) · [kitscenes-map-perception](https://github.com/KITScenes/kitscenes-map-perception) (every map-perception project, one setup) · [all KITScenes repositories](https://github.com/KITScenes)
+
 # HRDX: A Large-Scale Vector HD-Map Dataset
 
 [![Paper](https://img.shields.io/badge/arXiv-2606.17080-b31b1b.svg)](https://arxiv.org/abs/2606.17080)

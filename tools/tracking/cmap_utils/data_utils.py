@@ -1,6 +1,7 @@
-import mmcv
+import hashlib
 import os
-from mmdet3d.datasets import build_dataloader
+from mmengine.fileio import load
+from mmengine.utils import ProgressBar
 import numpy as np
 from copy import deepcopy
 from functools import partial
@@ -8,12 +9,6 @@ from multiprocessing import Pool
 
 from .utils import *
 from .match_utils import *
-
-cat2id = {
-    'ped_crossing': 0,
-    'divider': 1,
-    'boundary': 2,
-}
 
 def get_gts(dataset,new_split=False,N_WORKERS=16):
     roi_size = dataset.roi_size
@@ -23,19 +18,27 @@ def get_gts(dataset,new_split=False,N_WORKERS=16):
         dataset_name = 'RDX'
     else:
         dataset_name = 'nusc'
+    # the GT cache of vector_eval.py (same eval_config dataset), named after the info file: without the hash,
+    # every other dataset fell back to a shared tmp_gts_nusc_* name
+    ann_hash = hashlib.md5(dataset.ann_file.encode()).hexdigest()[:8]
     if new_split:
-        tmp_file = f'./tmp_gts_{dataset_name}_{roi_size[0]}x{roi_size[1]}_newsplit.pkl'
+        tmp_file = f'./tmp_gts_{dataset_name}_{roi_size[0]}x{roi_size[1]}_{ann_hash}_newsplit.pkl'
     else:
-        tmp_file = f'./tmp_gts_{dataset_name}_{roi_size[0]}x{roi_size[1]}.pkl'
-    if os.path.exists(tmp_file):
+        tmp_file = f'./tmp_gts_{dataset_name}_{roi_size[0]}x{roi_size[1]}_{ann_hash}.pkl'
+    if type(dataset).__name__ == 'KITScenesDataset':
+        # no cache: the GT is read from the info file each time (a cache named after the path outlived a new
+        # conversion of the infos)
+        tmp_file = None
+    if tmp_file is not None and os.path.exists(tmp_file):
         print(f'loading cached gts from {tmp_file}')
-        gts = mmcv.load(tmp_file)
+        gts = load(tmp_file)
     else:
         print('collecting gts...')
+        from plugin.datasets.builder import build_dataloader  # the plugin is importable after import_plugin
         gts = {}
         dataloader = build_dataloader(
             dataset, samples_per_gpu=1, workers_per_gpu=N_WORKERS, shuffle=False, dist=False)
-        pbar = mmcv.ProgressBar(len(dataloader))
+        pbar = ProgressBar(len(dataloader))
         for data in dataloader:
             token = deepcopy(data['img_metas'].data[0][0]['token'])
             gt = deepcopy(data['vectors'].data[0][0])
@@ -53,8 +56,8 @@ def get_gts(dataset,new_split=False,N_WORKERS=16):
     return gts
 
 def prepare_data_multi(token,idx,pred,gts,origin,roi_size,interp_num,dataset,denorm=False):
-    num_gts = np.array([0,0,0])
-    num_preds = np.array([0,0,0])
+    num_gts = np.zeros(len(cat2id), dtype=int)
+    num_preds = np.zeros(len(cat2id), dtype=int)
     denorm_gt = {}
 
     gt = gts[token]
@@ -92,8 +95,8 @@ def get_data(pred_matching_result_raw,gts,origin,roi_size,num_interp,result_path
 
     denormed_gts = {}
     pred_matching_result = {}
-    num_gts = np.zeros(3)
-    num_preds = np.zeros(3)
+    num_gts = np.zeros(len(cat2id))
+    num_preds = np.zeros(len(cat2id))
     with Pool(processes=16) as pool:
         data_infos = pool.starmap(fn,token_list)
     for data_info in data_infos:

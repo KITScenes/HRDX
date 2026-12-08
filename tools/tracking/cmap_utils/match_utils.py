@@ -4,12 +4,6 @@ from scipy.optimize import linear_sum_assignment
 
 from .utils import *
 
-cat2id = {
-    'ped_crossing': 0,
-    'divider': 1,
-    'boundary': 2,
-}
-
 def get_prev2curr_matrix(prev_meta,curr_meta):
     # get relative pose
     prev_e2g_trans = torch.tensor(prev_meta['ego2global_translation'], dtype=torch.float64)

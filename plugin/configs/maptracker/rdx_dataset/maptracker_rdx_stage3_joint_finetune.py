@@ -1,11 +1,11 @@
-from importlib import import_module
+# _base_ and __import__, no import statement: mmengine parses a config with read_base() or with an import of a
+# module it does not consider built-in (importlib under some Python installs) as a lazy-import config, in which
+# the schema module cannot be called
+_base_ = [
+    '../../_base_/default_runtime.py'
+]
 
-from mmengine.config import read_base
-
-with read_base():
-    from ..._base_.default_runtime import *
-
-_schema = import_module('plugin.datasets.map_utils.rdx_schema')
+_schema = __import__('plugin.datasets.map_utils.rdx_schema', fromlist=['CAT2ID'])
 cat2id = dict(_schema.CAT2ID)
 
 # model type

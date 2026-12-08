@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from mmengine.dist import is_main_process
 from mmengine.runner import load_checkpoint
 
 from mmdet3d.registry import MODELS as MMDET3D_MODELS
@@ -694,7 +695,7 @@ class MapTracker(BaseMapper):
         self._store_fusion_metrics(fusion_metrics)
         return fused_bev
 
-    def _aerial_only_bev(self, aerial_img, device):
+    def _aerial_only_bev(self, aerial_img, device, batch_size=1):
         """Produce BEV features from aerial imagery alone, bypassing the
         camera backbone and FusionBEV entirely.
 
@@ -710,7 +711,8 @@ class MapTracker(BaseMapper):
             # of samples may lack aerial crops.
             self._warn_aerial_missing()
             embed_ch = self.sat_out_channels or 256
-            return torch.zeros(1, embed_ch, self.bev_h, self.bev_w,
+            # one per sample: a batch dimension of 1 broke batches > 1
+            return torch.zeros(batch_size, embed_ch, self.bev_h, self.bev_w,
                                device=device)
         aid_bev = self.sat_encoder(aerial_tensor)
         aid_bev = self.sat_downsampler(aid_bev)
@@ -1107,7 +1109,7 @@ class MapTracker(BaseMapper):
 
         if _use_memory:
             self.memory_bank.set_bank_size(self.mem_len)
-            self.memory_bank.init_memory(bs=bs)
+            self.memory_bank.init_memory(bs=bs, device=self.plane.device)
 
         # History records for bev features
         history_bev_feats = []
@@ -1128,7 +1130,7 @@ class MapTracker(BaseMapper):
                 prev_aerial_img = None
                 if all_prev_data is not None and isinstance(all_prev_data[t], dict):
                     prev_aerial_img = all_prev_data[t].get('aerial_img', None)
-                _bev_feats = self._aerial_only_bev(prev_aerial_img, img.device)
+                _bev_feats = self._aerial_only_bev(prev_aerial_img, img.device, img.shape[0])
                 mlvl_feats = None
             else:
                 _bev_feats, mlvl_feats = self.backbone(all_img_prev[t], all_img_metas_prev[t], t, history_bev_feats, 
@@ -1329,7 +1331,7 @@ class MapTracker(BaseMapper):
 
         fusion_metrics_curr = {}
         if self.aerial_only:
-            _bev_feats = self._aerial_only_bev(aerial_img, img.device)
+            _bev_feats = self._aerial_only_bev(aerial_img, img.device, img.shape[0])
         else:
             _bev_feats, mlvl_feats = self.backbone(img, img_metas, num_prev_frames, history_bev_feats, history_img_metas, all_history_coord,
                         points=None, img_backbone_gradient=img_backbone_gradient)
@@ -1646,7 +1648,7 @@ class MapTracker(BaseMapper):
             if self.use_memory:
                 self.memory_bank.set_bank_size(self.test_time_history_steps)
                 #self.memory_bank.set_bank_size(self.mem_len)
-                self.memory_bank.init_memory(bs=1)
+                self.memory_bank.init_memory(bs=1, device=self.plane.device)
             self.history_bev_feats_all = []
             self.history_img_metas_all = []
         
@@ -1661,7 +1663,7 @@ class MapTracker(BaseMapper):
                     self.process_history_info(img_metas, history_img_metas)
 
         if self.aerial_only:
-            _bev_feats = self._aerial_only_bev(aerial_img, img.device)
+            _bev_feats = self._aerial_only_bev(aerial_img, img.device, img.shape[0])
         else:
             _bev_feats, mlvl_feats = self.backbone(img, img_metas, local_idx, history_bev_feats, history_img_metas,
                             all_history_coord, points=points)
@@ -1951,7 +1953,7 @@ class MapTracker(BaseMapper):
             mapping_cpu = raw_prev2cur.detach().cpu()
             valid_gt_idx = (indices_cpu >= 0) & (indices_cpu < mapping_cpu.shape[0])
             if not valid_gt_idx.all():
-                if self.training and torch.cuda.current_device() == 0:
+                if self.training and is_main_process():
                     invalid = indices_cpu[~valid_gt_idx]
                     print('[prepare_track_queries] invalid prev_target indices:', invalid.tolist(),
                           'max_gt_idx:', int(mapping_cpu.shape[0]))

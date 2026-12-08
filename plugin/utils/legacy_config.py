@@ -4,6 +4,10 @@ from typing import Any, Dict
 
 from mmengine.config import Config, ConfigDict
 
+# register ResumableIterBasedTrainLoop and ResumableDefaultSampler (used below)
+import plugin.core.loops  # noqa: F401
+import plugin.datasets.samplers.resumable_sampler  # noqa: F401
+
 
 def _to_config_dict(cfg: Any) -> Any:
     if isinstance(cfg, ConfigDict):
@@ -38,7 +42,7 @@ def adapt_legacy_runner_cfg(cfg: Config) -> None:
         batch_size=samples_per_gpu,
         num_workers=workers_per_gpu,
         persistent_workers=persistent_workers,
-        sampler=dict(type='DefaultSampler', shuffle=True),
+        sampler=dict(type='ResumableDefaultSampler', shuffle=True),  # DefaultSampler that resumes without loading
         dataset=train_dataset,
     )
     cfg.test_dataloader = None
@@ -55,7 +59,7 @@ def adapt_legacy_runner_cfg(cfg: Config) -> None:
         max_iters = max_epochs
 
     cfg.train_cfg = ConfigDict(
-        type='IterBasedTrainLoop',
+        type='ResumableIterBasedTrainLoop',  # resumes without loading the trained batches (plugin/core/loops.py)
         max_iters=max_iters,
         val_interval=eval_interval if eval_interval > 0 else 0,
     )
@@ -98,13 +102,15 @@ def adapt_legacy_runner_cfg(cfg: Config) -> None:
     if base_lr is not None and min_lr_ratio is not None:
         eta_min = base_lr * min_lr_ratio
 
+    # mmcv 1.x (MapTracker's runner): the cosine runs over all iterations from iteration 0 and the linear warm-up is a
+    # factor on it (mmengine multiplies the schedulers active in an iteration), as the StreamMapNet adapter
     schedulers.append(
         ConfigDict(
             type='CosineAnnealingLR',
             by_epoch=False,
-            begin=warmup_iters,
+            begin=0,
             end=max_iters,
-            T_max=max_iters - warmup_iters if warmup_iters < max_iters else max_iters,
+            T_max=max_iters,
             eta_min=eta_min if eta_min is not None else 0,
         ))
     cfg.param_scheduler = schedulers
@@ -126,6 +132,12 @@ def adapt_legacy_runner_cfg(cfg: Config) -> None:
     )
 
     cfg.log_processor = ConfigDict(by_epoch=False)
+
+    # mmcv 1.x's tools/train.py: SyncBN = True in the config converts the BatchNorms (nn.SyncBatchNorm; mmengine does
+    # it only when distributed), seed 0 by default (the run was random before)
+    if cfg.get('SyncBN', False) and not cfg.get('sync_bn', None):
+        cfg.sync_bn = 'torch'
+    cfg.setdefault('randomness', ConfigDict(seed=0))
 
     legacy_eval_cfg = ConfigDict(
         dataset_cfg=val_dataset,

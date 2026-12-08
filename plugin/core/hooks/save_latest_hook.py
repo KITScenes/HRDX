@@ -1,6 +1,6 @@
 import os
+import os.path as osp
 import shutil
-from typing import Dict
 
 from mmengine.hooks import Hook
 from mmengine.registry import HOOKS
@@ -8,56 +8,33 @@ from mmengine.registry import HOOKS
 
 @HOOKS.register_module()
 class SaveLatestCheckpointHook(Hook):
-    """Ensure the most recent checkpoint is duplicated to ``latest.pth``.
+    """``latest.pth`` in the work dir, pointing at the newest checkpoint, as mmcv 1.x's runner kept it (the docs and
+    tools use it). After HRDX's hook of the same name; mmengine has no ``after_save_checkpoint`` point, so it
+    follows the CheckpointHook's ``last_ckpt`` after every iteration and at the end of training. A relative
+    symlink like mmcv 1.x's, a copy where symlinks are not possible."""
 
-    MMEngine already tracks the latest checkpoint path via the message hub, but
-    some downstream tooling still expects an explicit ``latest.pth`` file in the
-    work directory. This hook mirrors the most recently saved checkpoint after
-    every checkpointing event.
-    """
+    priority = 'VERY_LOW'  # after the CheckpointHook
 
-    priority = 'VERY_LOW'
+    def __init__(self):
+        self._linked = None
 
-    def after_save_checkpoint(self, runner, checkpoint: Dict) -> None:  # type: ignore[override]
-        """Copy the newest checkpoint to ``latest.pth``."""
-        last_ckpt = runner.message_hub.get_info('last_ckpt', None)
-        if last_ckpt is None:
+    def _update(self, runner):
+        if runner.rank != 0:
             return
-        if runner.world_size > 1 and runner.rank != 0:
+        last = runner.message_hub.get_info('last_ckpt', None)
+        if not isinstance(last, str) or last == self._linked or not osp.isfile(last):
             return
-        if not isinstance(last_ckpt, str) or not os.path.isfile(last_ckpt):
-            # Distributed runtimes such as DeepSpeed may produce directory
-            # checkpoints; skip mirroring in that scenario.
-            return
-
-        latest_path = os.path.join(runner.work_dir, 'latest.pth')
+        latest = osp.join(runner.work_dir, 'latest.pth')
+        if osp.lexists(latest):
+            os.remove(latest)
         try:
-            shutil.copy2(last_ckpt, latest_path)
-        except OSError as exc:  # pragma: no cover - filesystem issues
-            runner.logger.warning(
-                f'Failed to update latest checkpoint at {latest_path}: {exc}')
-        else:
-            runner.logger.debug(f'Updated latest checkpoint: {latest_path}')
+            os.symlink(osp.relpath(last, runner.work_dir), latest)
+        except OSError:
+            shutil.copy2(last, latest)
+        self._linked = last
 
-    def after_train(self, runner) -> None:  # type: ignore[override]
-        """Ensure ``latest.pth`` exists when training stops early."""
-        last_ckpt = runner.message_hub.get_info('last_ckpt', None)
-        if last_ckpt is None:
-            last_file = os.path.join(runner.work_dir, 'last_checkpoint')
-            if os.path.isfile(last_file):
-                try:
-                    with open(last_file, 'r') as f:
-                        path = f.read().strip()
-                except OSError:
-                    path = None
-                if path:
-                    runner.message_hub.update_info('last_ckpt', path)
-                    last_ckpt = path
+    def after_train_iter(self, runner, batch_idx, data_batch=None, outputs=None):
+        self._update(runner)
 
-        if isinstance(last_ckpt, str) and os.path.isfile(last_ckpt):
-            latest_path = os.path.join(runner.work_dir, 'latest.pth')
-            try:
-                shutil.copy2(last_ckpt, latest_path)
-            except OSError as exc:  # pragma: no cover
-                    runner.logger.warning(
-                        f'Failed to update latest checkpoint at {latest_path}: {exc}')
+    def after_train(self, runner):
+        self._update(runner)

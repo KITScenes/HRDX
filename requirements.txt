@@ -1,13 +1,18 @@
-# Pip dependencies for the maptracker conda env. PyTorch, mmcv, mmengine,
-# mmdet, mmsegmentation, and mmdetection3d are installed separately per
-# docs/installation.md (the install order matters for CUDA-extension wheels),
-# so they are intentionally NOT pinned here.
+# Pip dependencies of the OpenMMLab 2.x environment (Python 3.10; docs/kitscenes.md "Environment"). PyTorch, mmcv,
+# mmengine, mmdet, mmsegmentation and mmdetection3d are installed before, per docs/kitscenes.md (the install order
+# matters for the CUDA-extension wheels), so they are intentionally NOT pinned here. The pins are the tested
+# environment's (2026-11-12).
+# nuscenes-devkit is NOT listed: install it with `pip install nuscenes-devkit==1.2.0 --no-deps` (its own pins would
+# downgrade numpy / Shapely; 1.1.9 to 1.1.11 fail at import with matplotlib >= 3.8).
 av2==0.2.1
-nuscenes-devkit>=1.1.10
 einops==0.6.1
-numpy==1.24.4
-numba==0.58.1
-Shapely==1.8.5
-yapf==0.40.1
-setuptools==65.5.1
+numpy==1.26.4
+numba>=0.58.1
+Shapely==2.1.2
+yapf>=0.40.1
+setuptools<81
 imageio-ffmpeg==0.4.9
+# The KITScenes packages, pinned by git tag (github.com/KIT-MRT/kitscenes and github.com/KITScenes).
+# Without network: install local checkouts instead (pip install <path>/kitscenes[map] <path>/kitscenes-mmdet3d).
+kitscenes[map] @ git+https://github.com/KIT-MRT/kitscenes.git@v0.2.0
+kitscenes-mmdet3d @ git+https://github.com/KITScenes/kitscenes-mmdet3d.git@v0.2.0

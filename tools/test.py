@@ -1,20 +1,16 @@
 import argparse
-import mmcv
 import os
 import os.path as osp
 import torch
 import warnings
-from mmcv import Config, DictAction
 from mmcv.cnn import fuse_conv_bn
-from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
-from mmcv.runner import (get_dist_info, init_dist, load_checkpoint,
-                         wrap_fp16_model)
+from mmengine.config import Config, DictAction
+from mmengine.dist import get_dist_info, init_dist
+from mmengine.model import MMDistributedDataParallel
+from mmengine.registry import init_default_scope
+from mmengine.runner import load_checkpoint, set_random_seed
 
-from mmdet3d.apis import single_gpu_test
-from mmdet3d.datasets import build_dataset
-from mmdet3d.models import build_model
-from mmdet_train import set_random_seed
-from mmdet.datasets import replace_ImageToTensor
+from mmdet3d.registry import DATASETS, MODELS
 
 
 def parse_args():
@@ -84,7 +80,7 @@ def parse_args():
         choices=['none', 'pytorch', 'slurm', 'mpi'],
         default='none',
         help='job launcher')
-    parser.add_argument('--local_rank', type=int, default=0)
+    parser.add_argument('--local_rank', '--local-rank', type=int, default=0)  # torch >= 2.0 launch: --local-rank
     args = parser.parse_args()
     if 'LOCAL_RANK' not in os.environ:
         os.environ['LOCAL_RANK'] = str(args.local_rank)
@@ -116,7 +112,7 @@ def main():
         cfg.merge_from_dict(args.cfg_options)
     # import modules from string list.
     if cfg.get('custom_imports', None):
-        from mmcv.utils import import_modules_from_strings
+        from mmengine.utils import import_modules_from_strings
         import_modules_from_strings(**cfg['custom_imports'])
     # set cudnn_benchmark
     if cfg.get('cudnn_benchmark', False):
@@ -155,31 +151,18 @@ def main():
                 print(_module_path)
                 plg_lib = importlib.import_module(_module_path)
 
+    init_default_scope(cfg.get('default_scope', 'mmdet3d'))
+
     cfg.model.pretrained = None
-    # in case the test dataset is concatenated
-    samples_per_gpu = 1
-    if isinstance(cfg.data.test, dict):
-        cfg.data.test.test_mode = True
-        samples_per_gpu = cfg.data.test.pop('samples_per_gpu', 1)
-        if samples_per_gpu > 1:
-            # Replace 'ImageToTensor' to 'DefaultFormatBundle'
-            cfg.data.test.pipeline = replace_ImageToTensor(
-                cfg.data.test.pipeline)
-    elif isinstance(cfg.data.test, list):
-        for ds_cfg in cfg.data.test:
-            ds_cfg.test_mode = True
-        samples_per_gpu = max(
-            [ds_cfg.pop('samples_per_gpu', 1) for ds_cfg in cfg.data.test])
-        if samples_per_gpu > 1:
-            for ds_cfg in cfg.data.test:
-                ds_cfg.pipeline = replace_ImageToTensor(ds_cfg.pipeline)
+    # the test loader below takes one sample per GPU
+    cfg.data.test.test_mode = True
 
     # init distributed env first, since logger depends on the dist info.
     if args.launcher == 'none':
         distributed = False
     else:
         distributed = True
-        init_dist(args.launcher, **cfg.dist_params)
+        init_dist(args.launcher, **cfg.get('env_cfg', {}).get('dist_cfg', {}))
 
     # set random seeds
     if args.seed is not None:
@@ -196,7 +179,10 @@ def main():
 
     cfg.data.test.work_dir = cfg.work_dir
     print('work_dir: ',cfg.work_dir)
-    dataset = build_dataset(cfg.data.test)
+    dataset = DATASETS.build(cfg.data.test)
+    if args.eval and not getattr(dataset, 'has_labels', True):
+        raise ValueError(f'{dataset.ann_file}: label-free infos (a test split) cannot be evaluated: run with '
+                         f'--format-only for the submission (submission_kitscenes*.json in the work dir)')
     
     if args.result_path:
         outputs = args.result_path
@@ -218,18 +204,16 @@ def main():
     from plugin.core.apis.test import custom_multi_gpu_test as multi_gpu_test
     # build the model and load checkpoint
     cfg.model.train_cfg = None
-    model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
-    fp16_cfg = cfg.get('fp16', None)
-    if fp16_cfg is not None:
-        wrap_fp16_model(model)
+    model = MODELS.build(cfg.model)
     checkpoint = load_checkpoint(model, args.checkpoint, map_location='cpu')
     # embed()
 
     if args.fuse_conv_bn:
         model = fuse_conv_bn(model)
     if not distributed:
-        model = MMDataParallel(model, device_ids=[0])
-        outputs = single_gpu_test(model, data_loader, args.show, args.show_dir)
+        model = model.to('cuda' if torch.cuda.is_available() else 'cpu')
+        outputs = multi_gpu_test(model, data_loader, args.tmpdir,
+                                args.gpu_collect)
     else:
         model = MMDistributedDataParallel(
             model.cuda(),
@@ -242,7 +226,7 @@ def main():
     if rank == 0:
         kwargs = {} if args.eval_options is None else args.eval_options
         if args.format_only:
-            dataset.format_results(outputs, **kwargs)
+            dataset.format_results(outputs, **dict(dict(prefix=cfg.work_dir), **kwargs))  # the work dir, not None
         if args.eval:
             eval_kwargs = cfg.get('evaluation', {}).copy()
             if args.eval_options is not None:

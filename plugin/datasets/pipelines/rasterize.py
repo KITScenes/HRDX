@@ -21,6 +21,8 @@ class RasterizeMap(object):
         coords_dim (int): dimension of point coordinates
     """
 
+    supports_deferred_images = True  # touches no camera image
+
     def __init__(self, 
                  roi_size: Union[Tuple, List], 
                  canvas_size: Union[Tuple, List], 

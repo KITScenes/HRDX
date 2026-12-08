@@ -73,9 +73,11 @@ class VectorInstanceMemory(nn.Module):
     def set_bank_size(self, bank_size):
         self.bank_size = bank_size
 
-    def init_memory(self, bs):
+    def init_memory(self, bs, device=None):
+        """device: the model's (MapTracker passes it); by default CUDA if available, as before."""
         self.batch_size = bs
-        device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+        if device is None:
+            device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
         self.mem_bank = torch.zeros((self.bank_size, bs, self.max_number_ins, self.dim_in), dtype=torch.float32, device=device)
         self.mem_bank_seq_id = torch.zeros((self.bank_size, bs, self.max_number_ins), dtype=torch.long, device=device)
         self.mem_bank_trans = torch.zeros((self.bank_size, bs,  3),dtype=torch.float32, device=device)

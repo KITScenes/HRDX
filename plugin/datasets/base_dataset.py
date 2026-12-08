@@ -66,7 +66,8 @@ class BaseMapDataset(Dataset):
         if matching:
             assert self.multi_frame, 'The matching info has to loaded under the multi-frame setting'
             self.matching_file = ann_file[:-4] + '_gt_tracks.pkl'
-            assert os.path.isfile(self.matching_file)
+            assert os.path.isfile(self.matching_file), \
+                f'no GT tracks {self.matching_file} next to the infos (multi-frame training needs them)'
             self.load_matching(self.matching_file)
         
         self.idx2token = {}
@@ -169,6 +170,13 @@ class BaseMapDataset(Dataset):
     def get_sample(self, idx):
         raise NotImplementedError
 
+    def submission_meta(self):
+        '''Extra keys of the submission's ``meta`` (KITScenes: the identity of the infos' labels).'''
+        return {}
+
+    def after_format_results(self, submissions, prefix, pos_results=None):
+        '''Called after the vector submission is written to ``prefix`` (KITScenes: the kitscenes-map-eval ones).'''
+
     def format_results(self, results, denormalize=True, prefix=None, save_semantic=False):
         '''Format prediction result to submission format.
         
@@ -185,7 +193,7 @@ class BaseMapDataset(Dataset):
         meta = self.meta
         output_format = meta['output_format']
         submissions = {
-            'meta': meta,
+            'meta': dict(meta, **self.submission_meta()),
             'results': {},
         }
 
@@ -329,6 +337,8 @@ class BaseMapDataset(Dataset):
                 out_path_pos = osp.join(prefix, 'pos_predictions.pkl')
                 with open(out_path_pos, 'wb') as f:
                     pickle.dump(all_pos_results, f, protocol=pickle.HIGHEST_PROTOCOL)
+            self.after_format_results(submissions, prefix,
+                                      pos_results=None if self.eval_semantic else all_pos_results)
             
             return out_path
 
@@ -560,7 +570,8 @@ class BaseMapDataset(Dataset):
             want = self.multi_frame - 1
             replace_flag = window_len < want
             sampled_offsets = np.random.choice(window_len, want, replace=replace_flag).tolist()
-            sampled_offsets = sorted(sampled_offsets)
+            # largest offset first: the previous frames oldest first, as the model runs them in list order
+            sampled_offsets = sorted(sampled_offsets, reverse=True)
             local_indices_prev = [local_idx_curr - 1 - x for x in sampled_offsets]
             local_indices_prev = [x if x>=0 else 0 for x in local_indices_prev]
 
@@ -612,14 +623,19 @@ class BaseMapDataset(Dataset):
                 all_prev_data.append(data_prev)
                 used_local_indices_prev.append(actual_local_idx)
 
+            # a retried or fallback frame can be anywhere in the window: keep the frames oldest first
+            order = np.argsort(used_local_indices_prev, kind='stable')
+            all_prev_data = [all_prev_data[i] for i in order]
+            used_local_indices_prev = [used_local_indices_prev[i] for i in order]
+
             all_local2global_info = []
             if self.matching:
                 scene_matching_info = self.matching_meta[scene_name]
                 for local_idx_prev in used_local_indices_prev:
                     prev_local2global = DC(scene_matching_info['instance_ids'][local_idx_prev], cpu_only=True)
                     all_local2global_info.append(prev_local2global)
-            curr_local2global = DC(scene_matching_info['instance_ids'][local_idx_curr], cpu_only=True)
-            all_local2global_info.append(curr_local2global)
+                curr_local2global = DC(scene_matching_info['instance_ids'][local_idx_curr], cpu_only=True)
+                all_local2global_info.append(curr_local2global)
                     
             # Keep as list[dict] so mmcv.collate transposes over time:
             # per-sample list -> per-timestep dict-of-batch.

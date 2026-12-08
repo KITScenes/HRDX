@@ -59,6 +59,12 @@ def custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=False):
     for data in data_loader:
         with torch.no_grad():
             clean_data = {k: _unwrap_data_container(v, k) for k, v in data.items()}
+            if not hasattr(model, 'module') and hasattr(model, 'data_preprocessor'):
+                # a single process: no DDP wrapper moves the inputs to the model's device
+                clean_data = model.data_preprocessor(clean_data)
+            elif hasattr(getattr(getattr(model, 'module', None), 'data_preprocessor', None), 'decode_images'):
+                # DDP: the wrapper moves tensors; deferred camera images (img_decoder 'dali'/'gpu') are decoded here
+                clean_data = model.module.data_preprocessor.decode_images(clean_data)
             result = model(return_loss=False, rescale=True, **clean_data)
 
         if isinstance(result, dict):
@@ -97,6 +103,8 @@ def custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=False):
 def collect_results_cpu(result_part, size, tmpdir=None):
     """Collect results on CPU by saving them to temporary files."""
     rank, world_size = get_dist_info()
+    if world_size == 1:  # a single process (tools/test.py without a launcher): nothing to gather
+        return result_part[:size]
     if tmpdir is None:
         max_len = 512
         dir_tensor = torch.full((max_len,), 32, dtype=torch.uint8, device='cuda')

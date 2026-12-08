@@ -7,6 +7,7 @@ except Exception:  # pragma: no cover - fallback when unavailable
     class BasePoints:  # type: ignore[override]
         pass
 from mmdet3d.registry import TRANSFORMS
+from plugin.kitscenes_loading import DeferredJpegs, is_deferred
 from plugin.utils.tensor import to_tensor
 
 
@@ -16,11 +17,14 @@ class FormatBundleMap(object):
 
     These fields are formatted as follows.
 
-    - img: (1) transpose, (2) to tensor, (3) to DataContainer (stack=True)
+    - img: (1) transpose, (2) to tensor, (3) to DataContainer (stack=True); deferred JPEGs (img_decoder
+      'dali'/'gpu'): DataContainer(DeferredJpegs, cpu_only=True), decoded by the model's MapDataPreprocessor
     - semantic_mask (if exists): (1) to tensor, (2) to DataContainer (stack=True)
     - vectors (if exists): (1) to DataContainer (cpu_only=True)
     - img_metas: (1) to DataContainer (cpu_only=True)
     """
+
+    supports_deferred_images = True
 
     def __init__(self, process_img=True, 
                 keys=['img', 'semantic_mask', 'vectors'], 
@@ -58,7 +62,9 @@ class FormatBundleMap(object):
             results[key] = DC(to_tensor(results[key]), stack=False)
 
         if 'img' in results and self.process_img:
-            if isinstance(results['img'], list):
+            if is_deferred(results['img']):  # the bytes and the recorded steps, passed on untouched by the collate
+                results['img'] = DC(DeferredJpegs(results['img']), cpu_only=True)
+            elif isinstance(results['img'], list):
                 # process multiple imgs in single frame
                 imgs = [img.transpose(2, 0, 1) for img in results['img']]
                 imgs = np.ascontiguousarray(np.stack(imgs, axis=0))
@@ -116,6 +122,8 @@ class Collect3D(object):
             ``img_metas``. Defaults to ``('img_shape', 'ori_shape')`` but
             typically overridden via config.
     """
+
+    supports_deferred_images = True
 
     def __init__(self,
                  keys,

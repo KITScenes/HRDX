@@ -1,5 +1,6 @@
 import argparse
 from mmengine.config import Config
+from mmengine.registry import init_default_scope
 from mmengine.fileio import load
 import os
 from mmdet3d.registry import DATASETS
@@ -20,12 +21,6 @@ fontScale              = 2
 fontColor              = (255,0,0)
 thickness              = 2
 lineType               = 2
-
-cat2id = {
-    'ped_crossing': 0,
-    'divider': 1,
-    'boundary': 2,
-}
 
 N_WORKERS = 10
 
@@ -90,11 +85,7 @@ def get_scene_matching_result(args,cfg,pred_results,dataset,origin,roi_size,
     scores_seq = []
 
     ids_seq = []
-    global_map_index = {
-        0: 0,
-        1: 0,
-        2: 0,
-    }
+    global_map_index = {label: 0 for label in cat2id.values()}
     frame_token_list = []
     pred_data_list = []
     meta_list = []
@@ -185,7 +176,7 @@ def generate_results(ids_info,vectors_seq,scores_seq,meta_list,scene_name):
         output_dict['meta'] = meta_list[f_idx]
         for label in cat2id.values():
             for local_idx, global_label_idx in ids_info[f_idx][label].items():
-                overall_count_idx = label*100 + global_label_idx
+                overall_count_idx = (label, global_label_idx)  # label*100 + id collided beyond 100 tracks
                 if overall_count_idx not in global_gt_idx.keys():
                     overall_global_idx = instance_count
                     global_gt_idx[overall_count_idx] = overall_global_idx
@@ -214,6 +205,8 @@ def main():
     args = parse_args()
     cfg = Config.fromfile(args.config)
     import_plugin(cfg)
+    set_cat2id(cfg.cat2id)  # the config's classes, not the hard-coded three
+    init_default_scope(cfg.get('default_scope', 'mmdet3d'))  # the plugin's transforms, as prepare_gt_tracks.py
     dataset = DATASETS.build(cfg.match_config)
 
     scene_name2idx = {}
